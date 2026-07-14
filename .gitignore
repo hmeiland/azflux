@@ -1,0 +1,8 @@
+# opencode / local tooling artifacts (not part of azflux)
+# no trailing slash: also matches the .codegraph symlink, not just a real dir
+.omo
+.codegraph
+
+# Python bytecode
+__pycache__/
+*.py[cod]

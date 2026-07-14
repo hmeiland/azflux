@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""azflux - operate an Azure-hosted Flux system instance as if you were on it.
+
+Two responsibilities:
+
+  * ``azflux deploy``  provisions the cluster by wrapping the verified
+    ``azure-verify/*.sh`` scripts (no logic is re-implemented here).
+
+  * ``azflux <flux-subcommand> ...``  forwards to ``flux ...`` on the compute
+    node, so ``azflux run hostname``, ``azflux jobs -a``, ``azflux uptime``,
+    ``azflux resource list`` and every other flux command behave as though you
+    were logged into the cluster.
+
+Connection is over ``az vm run-command`` (Azure control plane) executing
+``docker exec`` in the broker container - matching the deployment's security
+model (no SSH, no public IPs). Each proxied command is one control-plane
+round-trip, so expect a few seconds of latency per call.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NoReturn
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEPLOY_DIR = SCRIPT_DIR / "azure-verify"
+
+# Defaults target the current live ACI topology (leader on ACI, compute on VM).
+DEFAULT_RG = "hugo-flux"
+DEFAULT_VM = "flux-cn1"
+DEFAULT_CONTAINER = "flux"
+DEFAULT_FLUX_URI = "local:///tmp/flux/run/local"  # deploy.sh (all-VM) uses /run/flux/local
+
+# Options consumed by azflux itself; anything else is forwarded to flux.
+GLOBAL_OPTS_WITH_VALUE = {"--rg", "--vm", "--container", "--flux-uri", "--subscription"}
+NATIVE_COMMANDS = {"deploy", "destroy", "status", "help"}
+
+# Sentinel the remote shell prints so we can recover flux's real exit code.
+_RC_RE = re.compile(r"^__AZFLUX_RC__:(-?\d+)\s*$", re.MULTILINE)
+
+
+def fail(msg: str) -> NoReturn:
+    """Print an azflux-level error and exit non-zero."""
+    sys.stderr.write(f"azflux: {msg}\n")
+    raise SystemExit(2)
+
+
+@dataclass
+class Config:
+    """Resolved connection settings for one invocation."""
+
+    rg: str
+    vm: str
+    container: str
+    flux_uri: str
+    subscription: str | None
+    verbose: bool
+
+
+# --------------------------------------------------------------------------- #
+# Argument handling
+# --------------------------------------------------------------------------- #
+def split_global_opts(argv: list[str]) -> tuple[dict[str, str], bool, list[str]]:
+    """Consume leading azflux global options.
+
+    Global options must precede the command. The first token that is not a known
+    global option starts the command (which may itself be a flux subcommand, or
+    even a flux global flag such as ``--version`` that we forward verbatim).
+    Returns ``(opts, verbose, remainder)``.
+    """
+    opts: dict[str, str] = {}
+    verbose = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-v", "--verbose"):
+            verbose = True
+            i += 1
+            continue
+        if tok in GLOBAL_OPTS_WITH_VALUE:
+            if i + 1 >= len(argv):
+                fail(f"option {tok} requires a value")
+            opts[tok[2:].replace("-", "_")] = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--") and "=" in tok and tok.split("=", 1)[0] in GLOBAL_OPTS_WITH_VALUE:
+            key, val = tok[2:].split("=", 1)
+            opts[key.replace("-", "_")] = val
+            i += 1
+            continue
+        break
+    return opts, verbose, argv[i:]
+
+
+def load_config(opts: dict[str, str], verbose: bool) -> Config:
+    """Merge CLI global options over env vars over hard defaults."""
+
+    def pick(key: str, env: str, default: str) -> str:
+        return opts.get(key) or os.environ.get(env, default)
+
+    subscription = opts.get("subscription") or os.environ.get("AZFLUX_SUBSCRIPTION")
+    return Config(
+        rg=pick("rg", "AZFLUX_RG", DEFAULT_RG),
+        vm=pick("vm", "AZFLUX_VM", DEFAULT_VM),
+        container=pick("container", "AZFLUX_CONTAINER", DEFAULT_CONTAINER),
+        flux_uri=pick("flux_uri", "AZFLUX_FLUX_URI", DEFAULT_FLUX_URI),
+        subscription=subscription,
+        verbose=verbose,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# az helpers
+# --------------------------------------------------------------------------- #
+def _az(cfg: Config, args: list[str], *, capture: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run an ``az`` command, threading through --subscription and --verbose."""
+    cmd = ["az", *args]
+    if cfg.subscription:
+        cmd += ["--subscription", cfg.subscription]
+    if cfg.verbose:
+        sys.stderr.write("+ " + " ".join(shlex.quote(c) for c in cmd) + "\n")
+    try:
+        return subprocess.run(cmd, capture_output=capture, text=True, check=False)
+    except FileNotFoundError:
+        fail("az CLI not found. Install it and run 'az login'.")
+
+
+def _split_stdout_stderr(message: str) -> tuple[str, str]:
+    """Split a run-command 'message' field into its [stdout]/[stderr] blocks."""
+    rest = message.split("[stdout]", 1)[1] if "[stdout]" in message else message
+    if "[stderr]" in rest:
+        out, err = rest.split("[stderr]", 1)
+    else:
+        out, err = rest, ""
+    return out.strip("\n"), err.strip("\n")
+
+
+def _extract_rc(out: str) -> tuple[str, int]:
+    """Pull the __AZFLUX_RC__ sentinel out of stdout, returning (clean, rc)."""
+    match = _RC_RE.search(out)
+    if match is None:
+        return out.rstrip("\n"), 0
+    return _RC_RE.sub("", out).rstrip("\n"), int(match.group(1))
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+def cmd_flux(cfg: Config, flux_args: list[str]) -> int:
+    """Forward ``flux <flux_args>`` to the broker container on the compute VM."""
+    inner = " ".join(shlex.quote(a) for a in flux_args)
+    remote = (
+        f"docker exec -e FLUX_URI={shlex.quote(cfg.flux_uri)} "
+        f"{shlex.quote(cfg.container)} flux {inner}"
+        "; __rc=$?; printf '\\n__AZFLUX_RC__:%d\\n' \"$__rc\"; exit $__rc"
+    )
+    proc = _az(
+        cfg,
+        [
+            "vm", "run-command", "invoke",
+            "-g", cfg.rg, "-n", cfg.vm,
+            "--command-id", "RunShellScript",
+            "--scripts", remote,
+            "--query", "value[0].message", "-o", "tsv",
+        ],
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or "azflux: 'az vm run-command' failed\n")
+        return proc.returncode or 1
+
+    out, err = _split_stdout_stderr(proc.stdout)
+    out, rc = _extract_rc(out)
+    if out:
+        print(out)
+    if err:
+        sys.stderr.write(err + "\n")
+    return rc
+
+
+def _run_script(cfg: Config, script: Path, env_overrides: dict[str, str]) -> int:
+    """Run one of the azure-verify/*.sh scripts with inherited stdio."""
+    if not script.is_file():
+        fail(f"script not found: {script}")
+    if cfg.subscription:
+        sub = subprocess.run(["az", "account", "set", "-s", cfg.subscription], check=False)
+        if sub.returncode != 0:
+            return sub.returncode
+    env = os.environ.copy()
+    env["RG"] = cfg.rg
+    env.update(env_overrides)
+    if cfg.verbose:
+        shown = " ".join(f"{k}={v}" for k, v in sorted(env_overrides.items()))
+        sys.stderr.write(f"+ RG={cfg.rg} {shown} bash {script}\n")
+    return subprocess.run(["bash", str(script)], env=env, check=False).returncode
+
+
+def cmd_deploy(cfg: Config, argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="azflux deploy", description="Provision the Flux cluster on Azure."
+    )
+    parser.add_argument(
+        "--topology", choices=["aci", "vm"], default="aci",
+        help="aci: leader on Azure Container Instances (default, cheaper). "
+             "vm: leader on a second VM.",
+    )
+    parser.add_argument("--region", default=os.environ.get("AZFLUX_LOCATION", "eastus"))
+    parser.add_argument("--vm-size", default=None, help="compute VM size (default: script default)")
+    parser.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
+    args = parser.parse_args(argv)
+
+    script = DEPLOY_DIR / ("deploy-aci.sh" if args.topology == "aci" else "deploy.sh")
+    overrides = {"LOCATION": args.region}
+    if args.vm_size:
+        overrides["VM_SIZE"] = args.vm_size
+    if args.yes:
+        overrides["FORCE"] = "1"
+
+    rc = _run_script(cfg, script, overrides)
+    if rc == 0 and args.topology == "vm":
+        sys.stderr.write(
+            "\nNote: the all-VM topology uses FLUX_URI=local:///run/flux/local.\n"
+            "Run proxy commands with:  azflux --flux-uri local:///run/flux/local <cmd>\n"
+            "                     or:  AZFLUX_FLUX_URI=local:///run/flux/local azflux <cmd>\n"
+        )
+    return rc
+
+
+def cmd_destroy(cfg: Config, argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="azflux destroy", description="Delete the whole resource group."
+    )
+    parser.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
+    args = parser.parse_args(argv)
+    overrides = {"FORCE": "1"} if args.yes else {}
+    return _run_script(cfg, DEPLOY_DIR / "destroy.sh", overrides)
+
+
+def cmd_status(cfg: Config, argv: list[str]) -> int:
+    argparse.ArgumentParser(prog="azflux status").parse_args(argv)
+    print(f"target       : rg={cfg.rg} vm={cfg.vm} container={cfg.container}")
+    print(f"flux uri     : {cfg.flux_uri}")
+    print(f"subscription : {cfg.subscription or '<active az context>'}")
+
+    aci = _az(
+        cfg,
+        [
+            "container", "show", "-g", cfg.rg, "-n", "flux-mgmt",
+            "--query", "{state:instanceView.state, ip:ipAddress.ip, "
+                       "restarts:containers[0].instanceView.restartCount}",
+            "-o", "json",
+        ],
+    )
+    if aci.returncode == 0 and aci.stdout.strip():
+        print("\nACI leader (flux-mgmt):")
+        print(aci.stdout.strip())
+
+    print("\n### flux uptime:")
+    rc1 = cmd_flux(cfg, ["uptime"])
+    print("\n### flux resource list:")
+    rc2 = cmd_flux(cfg, ["resource", "list"])
+    return rc1 or rc2
+
+
+HELP = """\
+azflux - operate an Azure-hosted Flux system instance as if you were on it.
+
+USAGE
+  azflux [GLOBAL-OPTS] <command> [args...]
+
+NATIVE COMMANDS
+  deploy [--topology aci|vm] [--region R] [--vm-size S] [-y]
+                        provision the cluster (wraps azure-verify/deploy*.sh)
+  destroy [-y]          delete the whole resource group (azure-verify/destroy.sh)
+  status                show the target + leader/broker state
+  help                  show this help
+
+EVERYTHING ELSE IS FORWARDED TO flux ON THE COMPUTE NODE
+  azflux run -N1 -n1 hostname        ->  flux run -N1 -n1 hostname
+  azflux submit --job-name=j hostname
+  azflux jobs -a
+  azflux uptime
+  azflux resource list
+  azflux <cmd> --help                ->  flux <cmd> --help  (flux's own options)
+  azflux flux <args...>              explicit passthrough (bypass native names)
+
+GLOBAL OPTIONS (must precede the command; each has an env fallback)
+  --rg RG               resource group        [AZFLUX_RG, default hugo-flux]
+  --vm NAME             compute VM name        [AZFLUX_VM, default flux-cn1]
+  --container NAME      broker container name  [AZFLUX_CONTAINER, default flux]
+  --flux-uri URI        broker local URI       [AZFLUX_FLUX_URI, default local:///tmp/flux/run/local]
+  --subscription SUB    Azure subscription     [AZFLUX_SUBSCRIPTION, default: active az context]
+  -v, --verbose         echo the underlying az command to stderr
+
+Connection is over 'az vm run-command' (no SSH / no public IPs); each proxied
+command is one control-plane round-trip, so expect a few seconds of latency.
+"""
+
+
+def main(argv: list[str]) -> int:
+    opts, verbose, rest = split_global_opts(argv)
+    if not rest:
+        print(HELP, end="")
+        return 0
+
+    command, cmd_args = rest[0], rest[1:]
+    if command in ("help", "-h", "--help"):
+        print(HELP, end="")
+        return 0
+
+    cfg = load_config(opts, verbose)
+    if command == "deploy":
+        return cmd_deploy(cfg, cmd_args)
+    if command == "destroy":
+        return cmd_destroy(cfg, cmd_args)
+    if command == "status":
+        return cmd_status(cfg, cmd_args)
+    if command == "flux":  # explicit escape hatch past the native names
+        return cmd_flux(cfg, cmd_args)
+    return cmd_flux(cfg, [command, *cmd_args])
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        raise SystemExit(130)

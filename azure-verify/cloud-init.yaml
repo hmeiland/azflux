@@ -1,0 +1,54 @@
+#cloud-config
+# ---------------------------------------------------------------------------
+# Flux Azure verify - IDENTICAL cloud-init for BOTH VMs (flux-mgmt, flux-cn1).
+#
+# The Flux system-instance config is byte-identical on every node; each broker
+# derives its own rank by matching its hostname against [bootstrap].hosts.
+# Azure sets the VM hostname = VM name, so naming the VMs flux-mgmt / flux-cn1
+# (done in deploy.sh) is what assigns ranks 0 and 1.
+# ---------------------------------------------------------------------------
+package_update: true
+packages:
+  - docker.io
+
+write_files:
+  # Flux system-instance config - see flux-config-bootstrap(5) / -resource(5).
+  # The curve.cert referenced below is generated + distributed by deploy.sh
+  # AFTER boot (it cannot exist at cloud-init time).
+  - path: /etc/flux/system/conf.d/system.toml
+    permissions: '0644'
+    owner: root:root
+    content: |
+      [bootstrap]
+      # Shared CURVE certificate (required for instance size > 1). Placed by deploy.sh.
+      curve_cert = "/etc/flux/system/curve.cert"
+      default_port = 8050
+      # Bind the overlay on all interfaces. "*" works on both the VM (primary NIC)
+      # and an ACI container group (whose NIC is not named eth0). %p expands to the port.
+      default_bind = "tcp://*:%p"
+      # Connect to peers by hostname (%h); resolved via VNet DNS / docker --add-host.
+      default_connect = "tcp://%h:%p"
+      # Rank order == broker ranks. Rank 0 (flux-mgmt) is the leader / TBON parent.
+      hosts = [
+        { host = "flux-mgmt" },
+        { host = "flux-cn1" },
+      ]
+
+      [resource]
+      # Keep user jobs OFF the management/leader node, so every job routes to flux-cn1.
+      exclude = "flux-mgmt"
+
+      # R must describe EVERY bootstrap host (both ranks) or the resource module
+      # aborts rc1 with "reranking R: Number of hosts (2) > node count (1)".
+      # flux-mgmt stays idle via 'exclude' above; it still needs an entry here.
+      # cores = "0": Standard_D2s_v5 presents 2 vCPUs as 1 core + 2 threads, so
+      # hwloc sees a single core "0". "0-1" drains nodes for "missing core1".
+      [[resource.config]]
+      hosts = "flux-mgmt,flux-cn1"
+      cores = "0"
+
+runcmd:
+  - systemctl enable --now docker
+  # Pre-pull the broker image so deploy.sh starts fast.
+  # NOTE: keep this tag in sync with FLUX_IMAGE in deploy.sh.
+  - docker pull fluxrm/flux-core:jammy
