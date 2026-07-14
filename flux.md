@@ -58,6 +58,7 @@ into the cluster:
   - `flux-mgmt` — ACI container group (rank 0, leader; **excluded**), delegated subnet `10.42.2.0/24`
   - `flux-nat` NAT gateway (+ `flux-nat-pip`) — outbound path for VNet-injected ACI + VM image pulls
 - Image: `fluxrm/flux-core:jammy` on both the VM (Docker) and the ACI container
+- EESSI: `software.eessi.io` (CernVM-FS) mounted on flux-cn1 + bind-mounted into the broker; usable from Flux jobs (see "EESSI on the compute node")
 - State: **VERIFIED** — both brokers up (`size 2`), job routing proven (see "Status: VERIFIED (ACI leader)").
 
 > COST: 1 VM + 1 ACI group + NAT gateway (Standard public IP) are live. Tear down with `azure-verify/destroy.sh`.
@@ -180,3 +181,47 @@ downgrade for anything long-lived. A tiny B-series VM (e.g. B1ms/B2s) is the che
 more-stable middle ground if cost is the only driver. Connection direction favors ACI:
 children (flux-cn1) initiate TCP *up* to the parent, so the ACI leader only needs inbound
 8050 - it never dials out to the compute nodes.
+
+## EESSI on the compute node (Approach A) - VERIFIED (2026-07-14)
+
+The EESSI scientific-software stack (delivered over CernVM-FS, repo `software.eessi.io`) is
+available to Flux jobs on flux-cn1. `deploy-aci.sh` / `deploy.sh` provision it (step 5b) and
+bind it into the broker container. Only the compute node needs it: flux-mgmt is `exclude`d and
+runs on ACI (no FUSE), so EESSI lives solely on the VM - which sidesteps ACI entirely.
+
+**Setup (per EESSI native-install docs)**
+- Install `cvmfs` + `cvmfs-config-eessi`; write `/etc/cvmfs/default.local` with
+  `CVMFS_CLIENT_PROFILE="single"`, `CVMFS_QUOTA_LIMIT=10000`, `CVMFS_HTTP_PROXY=DIRECT`
+  (no proxy -> no WPAD). Outbound to the Stratum-1 servers uses the existing NAT gateway.
+- **Persistent (non-autofs) mount on purpose**: `mount -t cvmfs software.eessi.io
+  /cvmfs/software.eessi.io` (+ `user_allow_other` so the uid-1002 broker reads it across the
+  bind). The broker is long-running; autofs unmounts /cvmfs on idle, so jobs would
+  intermittently lose EESSI. `cvmfs_config setup` is NOT run (it configures autofs).
+- Bind the repo into the broker: `-v /cvmfs/software.eessi.io:/cvmfs/software.eessi.io:ro`
+  (added conditionally, only when the host has it mounted - so flux-mgmt/ACI is unaffected).
+
+**Verified E2E (leader on ACI -> job lands on flux-cn1)**
+
+```
+$ azflux run bash -c 'source /cvmfs/software.eessi.io/versions/2023.06/init/bash; module load archspec; archspec cpu'
+Found EESSI repo @ /cvmfs/software.eessi.io/versions/2023.06!
+archdetect says x86_64/intel/icelake        <- D2s_v5 -> arch-optimized build auto-selected
+Environment set up to use EESSI (2023.06), have fun!
+icelake                                      <- real EESSI module loaded + run from CVMFS
+```
+
+- `module avail` enumerates the full stack (AmberTools, Armadillo, arpack-ng, archspec, ...).
+- `which archspec` -> `.../x86_64/intel/icelake/software/archspec/0.2.5-GCCcore-12.3.0/bin/archspec`.
+- Versions mounted: `2023.06`, `2025.06`, `2026.06` - pin one in `.../versions/<ver>/init/bash`.
+
+**Use it**
+
+```
+azflux run bash -c 'source /cvmfs/software.eessi.io/versions/2023.06/init/bash && module load <pkg> && <cmd>'
+```
+
+**Scale / durability notes**
+- The `single` profile has no Squid proxy; for >1 compute node add a Squid (`CVMFS_HTTP_PROXY`)
+  so nodes share cache and spare the Stratum-1 servers.
+- The manual mount is not in `/etc/fstab`, so a VM reboot needs a re-mount (re-running the
+  deploy script's step 5b restores it). The 10 GB CVMFS cache lives in `/var/lib/cvmfs`.

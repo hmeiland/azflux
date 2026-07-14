@@ -163,6 +163,33 @@ echo cert-installed
 EOF
 rc flux-cn1 "$TMP/putcert.sh" | only_stdout
 
+# ---- 5b. EESSI software stack on flux-cn1 (CernVM-FS / Approach A) ---------
+# Persistent (non-autofs) mount so the long-running broker never loses /cvmfs
+# on idle. Only flux-cn1 needs it (flux-mgmt is excluded from scheduling).
+cat > "$TMP/setup_eessi.sh" <<'EOF'
+set -e
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v cvmfs2 >/dev/null 2>&1; then
+  wget -q https://cvmrepo.s3.cern.ch/cvmrepo/apt/cvmfs-release-latest_all.deb -O /tmp/cvmfs-release.deb
+  dpkg -i /tmp/cvmfs-release.deb
+  apt-get update -qq
+  apt-get install -y cvmfs
+  wget -q https://github.com/EESSI/filesystem-layer/releases/download/latest/cvmfs-config-eessi_latest_all.deb -O /tmp/cvmfs-config-eessi.deb
+  dpkg -i /tmp/cvmfs-config-eessi.deb
+fi
+cat > /etc/cvmfs/default.local <<'CFG'
+CVMFS_CLIENT_PROFILE="single"
+CVMFS_QUOTA_LIMIT=10000
+CVMFS_HTTP_PROXY=DIRECT
+CFG
+grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo user_allow_other >> /etc/fuse.conf
+mkdir -p /cvmfs/software.eessi.io
+mountpoint -q /cvmfs/software.eessi.io || mount -t cvmfs software.eessi.io /cvmfs/software.eessi.io
+echo "eessi-ready: $(ls /cvmfs/software.eessi.io | tr '\n' ' ')"
+EOF
+log "Setting up EESSI (CernVM-FS) on flux-cn1"
+rc flux-cn1 "$TMP/setup_eessi.sh" | only_stdout
+
 # ---- 6. start broker containers -------------------------------------------
 # Same script on both nodes: each derives its rank from $(hostname).
 #   -Sbroker.rc2_none : no initial program, so rank 0 stays up as a service
@@ -173,7 +200,9 @@ rc flux-cn1 "$TMP/putcert.sh" | only_stdout
 cat > "$TMP/start.sh" <<EOF
 set -e
 docker rm -f flux 2>/dev/null || true
-docker run -d --name flux --user 0:0 --network host --hostname "\$(hostname)" --restart unless-stopped --add-host flux-mgmt:${MGMT_IP} --add-host flux-cn1:${CN1_IP} -v /etc/flux/system:/etc/flux/system:ro --entrypoint /bin/bash ${FLUX_IMAGE} -c 'mkdir -p /run/flux && exec flux broker --config-path=/etc/flux/system/conf.d -Srundir=/run/flux -Slocal-uri=local:///run/flux/local -Sbroker.rc2_none -Sbroker.quorum=1 -Slog-stderr-level=6'
+EESSI_MOUNT=""
+if mountpoint -q /cvmfs/software.eessi.io; then EESSI_MOUNT="-v /cvmfs/software.eessi.io:/cvmfs/software.eessi.io:ro"; fi
+docker run -d --name flux --user 0:0 --network host --hostname "\$(hostname)" --restart unless-stopped --add-host flux-mgmt:${MGMT_IP} --add-host flux-cn1:${CN1_IP} -v /etc/flux/system:/etc/flux/system:ro \$EESSI_MOUNT --entrypoint /bin/bash ${FLUX_IMAGE} -c 'mkdir -p /run/flux && exec flux broker --config-path=/etc/flux/system/conf.d -Srundir=/run/flux -Slocal-uri=local:///run/flux/local -Sbroker.rc2_none -Sbroker.quorum=1 -Slog-stderr-level=6'
 docker ps --filter name=flux --format '{{.Names}} {{.Status}}'
 EOF
 for vm in flux-mgmt flux-cn1; do
